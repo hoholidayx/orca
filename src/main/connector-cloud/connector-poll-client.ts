@@ -1,6 +1,5 @@
 // The machine side of the connector: one held poll, two confirmations per delivery, and turn events back.
 import { z } from 'zod'
-import * as abortSignal from '../../shared/concurrency/abort-signal-reason'
 import * as contract from '../../shared/connectors/connector-cloud-contract'
 import type { ExternalConversationHost } from '../external-conversations/external-conversation-host'
 import type { ExternalConversationSeam } from '../external-conversations/external-conversation-seam'
@@ -20,8 +19,6 @@ import { ConnectorWakePolls } from './connector-wake-polls'
 // a minute coarse); back from a silence near that, a fresh hello's snapshot restates them.
 const HELLO_AFTER_SILENCE_MS = 10 * 60_000
 const REVIEW_FEATURE: contract.ConnectorCloudFeature = 'review'
-
-export type { ConnectorPollClientOptions } from './connector-machine'
 
 export class ConnectorPollClient {
   readonly seam: ExternalConversationSeam
@@ -61,6 +58,7 @@ export class ConnectorPollClient {
   get cloudFeatures(): ReadonlySet<string> | null {
     return this.features
   }
+  readonly hasActiveHello = (): boolean => this.helloRev !== null
 
   constructor(private readonly options: ConnectorPollClientOptions) {
     this.seam = options.seam
@@ -124,7 +122,7 @@ export class ConnectorPollClient {
     this.saying = this.saying.then(say, say)
     // Waiting out a 409's spread or suspended rehello: the next cycle says it now.
     this.respread.cut()
-    this.pollBackoff.releaseSuspendWait()
+    this.pollBackoff.requestForegroundHello()
   }
 
   /** Posts an agent's reply to its conversation's thread while this client runs. `observe` sees
@@ -154,15 +152,12 @@ export class ConnectorPollClient {
 
   /** Resolves after an accepted hello, a stop, or the setup wait's deadline. */
   helloTaken(): Promise<void> {
-    return this.pollBackoff.withForegroundSetup(() => {
-      const signal = AbortSignal.any([this.stopped.signal, AbortSignal.timeout(10_000)])
-      const ready = () => this.helloRev !== null && this.botsSaid
-      return abortSignal
-        .waitForPromiseWithSignal(this.until(ready, signal), signal)
-        .catch((error: unknown) =>
-          abortSignal.isAbortSignalReason(signal, error) ? undefined : Promise.reject(error)
-        )
-    })
+    return this.pollBackoff.waitForegroundUntil(
+      () => this.helloRev !== null && this.botsSaid,
+      () => this.saying,
+      this.stopped.signal,
+      10_000
+    )
   }
 
   /** Resolves after the current hello and all work settle, or once stopped. */
@@ -218,11 +213,8 @@ export class ConnectorPollClient {
     const { signal } = this.stopped
     await this.pollBackoff.waitUnattendedRehello(this.helloRev === null && this.hadHello, signal)
     const refused = signal.aborted ? null : await this.sayHello()
-    if (signal.aborted) {
-      return null
-    }
-    if (refused) {
-      return connectorStop(refused) ?? this.backoff(refused, true)
+    if (signal.aborted || refused) {
+      return refused ? (connectorStop(refused) ?? this.backoff(refused, true)) : null
     }
     const { helloRev } = this
     // Stopped during the hello (null), or a wake-channel wait that ended without a poll.
@@ -240,9 +232,11 @@ export class ConnectorPollClient {
       contract.ConnectorPollResponse,
       { timeoutMs: contract.CONNECTOR_CLIENT_LIMITS.pollTimeoutMs, signal, background: true }
     )
-    // A stopped client admits nothing, even from an answer that arrived anyway.
-    if (signal.aborted) {
-      return null
+    // A final refusal stops now, whatever hello is in flight. A stopped client admits nothing, even
+    // from an answer that arrived anyway (and `halt` ignores its reason).
+    const stop = polled.ok ? null : connectorStop(polled)
+    if (signal.aborted || stop) {
+      return stop
     }
     if (!polled.ok) {
       // A hello in flight (sayChanged) may already replace this one: let it land before deciding.
@@ -260,7 +254,7 @@ export class ConnectorPollClient {
       }
       // A failed poll on the wake channel goes again after the backoff, not at the safety poll.
       this.wake.requestPoll()
-      return polled.status === 409 ? null : (connectorStop(polled) ?? this.backoff(polled))
+      return polled.status === 409 ? null : this.backoff(polled)
     }
     const answeredAt = performance.now()
     // After a long sleep or outage, a fresh snapshot restates workers the cloud may have forgotten.
@@ -276,6 +270,9 @@ export class ConnectorPollClient {
     const msLeft = (expiresAt: number): number =>
       expiresAt - response.serverNow - (performance.now() - answeredAt)
     this.deliveries.deliverAll(response.deliveries, msLeft, outbox)
+    if (response.refillItemAsks === true) {
+      this.options.onRefillItemAsks?.()
+    }
     return pollControl.obeyConnectorPollControl(response.control, this.random, this.stopped.signal)
   }
 
@@ -287,6 +284,7 @@ export class ConnectorPollClient {
   /** Null once the cloud took what this machine says now; otherwise why not. Each hello gets a fresh watch and snapshot. */
   private async helloIfOwed(again = true): Promise<ConnectorFailure | null> {
     await this.eventRequests.waitForRetry()
+    this.pollBackoff.clearForegroundHello()
     const { machine, events } = this.options
     const said = connectorHelloSaid(machine, this.features)
     const saidJson = JSON.stringify(said)
@@ -304,6 +302,7 @@ export class ConnectorPollClient {
       this.warnedTrimmed = true
       console.warn('[connector] the hello left out bots or triggers to fit what the cloud takes')
     }
+    await (!this.hadHello ? this.seam.warmCloudPrompts?.(this.host) : null)
     if (this.stopped.signal.aborted) {
       return null
     }
@@ -315,7 +314,7 @@ export class ConnectorPollClient {
     this.helloRev = null
     this.options.events.useCloudFeatures(this.features, answer.helloRev)
     this.wake.offer(answer.wake ?? null)
-    machine.helloAnswered?.(answer)
+    machine.helloAnswered?.(answer, this.deliveries.webhookEnded)
     // A fresh watch's first event is the snapshot, which opens this hello's numbered events.
     this.watch({ rev: answer.helloRev, again, current })
     this.helloRev = answer.helloRev
